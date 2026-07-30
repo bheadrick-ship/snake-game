@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java\" -jar \"/Users/brandonheadrick/.jolli/bin/jollimemory-hooks.jar\" gemini-after-agent",
+            "name": "jollimemory-session-tracker"
+          }
+        ]
+      }
+    ]
+  }
+}

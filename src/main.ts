@@ -16,6 +16,7 @@ import { MenuDemo } from './menu-demo'
 import { generateIronSnakeBoard, growIronSnakeBoard, ironSnakeGridSizeForArea } from './iron-snake'
 
 type GameMode = 'single' | 'pvp' | 'bvb'
+type DrawType = 'head' | 'body' | 'tail' | 'food' | 'head2' | 'body2' | 'tail2' | 'death'
 
 const ISO_MIN_WIDTH = 300
 const ISO_MAX_WIDTH = 1200
@@ -134,6 +135,8 @@ class SnakeGame {
   private gameSpeed: number = 200
   private baseSpeed: number = 200
   private gameLoop: number | null = null
+  private lastFrameTime: number | null = null
+  private logicAccumulator: number = 0
   private isPaused: boolean = false
   private isGameOver: boolean = false
   private gameStarted: boolean = false
@@ -170,6 +173,9 @@ class SnakeGame {
   private isoOriginX: number = 0
   private isoOriginY: number = 0
   private isoCache: { x: number; y: number }[][] = []
+  private cellCornerCache: Array<Array<Array<{ x: number; y: number }>>> = []
+  private cellHeightCache: number[][] = []
+  private drawObjects: Array<{ x: number; y: number; type: DrawType; seg?: number; segLen?: number }> = []
 
   // Overhead (top-down) view toggle. When active, the board is rendered flat
   // and axis-aligned; the prior isometric settings are saved for restoration.
@@ -343,6 +349,24 @@ class SnakeGame {
         this.isoCache[gy][gx] = this.toIso(gx, gy)
       }
     }
+
+    // Cache per-cell geometry for the current view so renderers can reuse it
+    // instead of re-projecting every block every frame.
+    this.cellCornerCache = []
+    this.cellHeightCache = []
+    for (let gy = 0; gy < this.gridSize; gy++) {
+      this.cellCornerCache[gy] = []
+      this.cellHeightCache[gy] = []
+      for (let gx = 0; gx < this.gridSize; gx++) {
+        this.cellCornerCache[gy][gx] = [
+          this.isoCache[gy][gx],
+          this.isoCache[gy][gx + 1],
+          this.isoCache[gy + 1][gx + 1],
+          this.isoCache[gy + 1][gx]
+        ]
+        this.cellHeightCache[gy][gx] = this.getBlockHeight(gx, gy)
+      }
+    }
   }
 
   private drawGroundPlane() {
@@ -511,16 +535,13 @@ class SnakeGame {
   }
 
   private drawBlock(gx: number, gy: number, topColor: string, rightColor: string, leftColor: string, heightScale: number = 1) {
-    const inset = 0.05
-    const bh = this.getBlockHeight(gx, gy) * heightScale
-    // Corners clockwise: TL, TR, BR, BL
-    const c = [
-      this.toIso(gx + inset, gy + inset),
-      this.toIso(gx + 1 - inset, gy + inset),
-      this.toIso(gx + 1 - inset, gy + 1 - inset),
-      this.toIso(gx + inset, gy + 1 - inset)
-    ]
-    this.drawPrism(c, bh, topColor, rightColor, leftColor)
+    const bh = this.cellHeightCache[gy]?.[gx] ? this.cellHeightCache[gy][gx] * heightScale : this.getBlockHeight(gx, gy) * heightScale
+    // Corners clockwise: TL, TR, BR, BL. Reuse the cached projection for the
+    // current view instead of projecting each corner from scratch every frame.
+    const c = this.cellCornerCache[gy]?.[gx]
+    if (!c) return
+    const corners = c.map(point => ({ x: point.x, y: point.y }))
+    this.drawPrism(corners, bh, topColor, rightColor, leftColor)
   }
 
   // Draw an extruded prism from 4 clockwise ground corners (already projected to
@@ -589,17 +610,12 @@ class SnakeGame {
     const hs = this.overheadView ? 1 : SnakeGame.HEAD_HEIGHT_SCALE
     this.drawBlock(gx, gy, colors[0], colors[1], colors[2], hs)
 
-    const bh = this.getBlockHeight(gx, gy) * hs
+    const bh = this.cellHeightCache[gy]?.[gx] ? this.cellHeightCache[gy][gx] * hs : this.getBlockHeight(gx, gy) * hs
     if (bh <= 0) return // flat overhead view: no vertical face to hold eyes
 
-    const inset = 0.05
     // Ground-plane corners, matching drawBlock (TL, TR, BR, BL clockwise).
-    const c = [
-      this.toIso(gx + inset, gy + inset),
-      this.toIso(gx + 1 - inset, gy + inset),
-      this.toIso(gx + 1 - inset, gy + 1 - inset),
-      this.toIso(gx + inset, gy + 1 - inset)
-    ]
+    const c = this.cellCornerCache[gy]?.[gx]
+    if (!c) return
 
     // The leading face is the grid edge whose outward normal is the travel
     // direction: UP=c0->c1, RIGHT=c1->c2, DOWN=c2->c3, LEFT=c3->c0. Skip it when
@@ -741,24 +757,25 @@ class SnakeGame {
     this.drawGridLines()
     this.drawGroundBorder()
 
-    // Collect all objects to render
-    type DrawType = 'head' | 'body' | 'tail' | 'food' | 'head2' | 'body2' | 'tail2' | 'death'
-    // seg/segLen carry the P1 segment's position along its body so the Rainbow
-    // Snake surprise can colour each segment by a hue derived from its index.
-    const objects: { x: number; y: number; type: DrawType; seg?: number; segLen?: number }[] = []
+    // Collect all objects to render. Reuse a single array so we avoid allocating
+    // a fresh object list on every frame.
+    const objects = this.drawObjects
+    objects.length = 0
 
     const segType = (index: number, len: number): DrawType =>
       index === 0 ? 'head' : index === len - 1 ? 'tail' : 'body'
 
-    this.snake.forEach((segment, index) => {
+    for (let index = 0; index < this.snake.length; index++) {
+      const segment = this.snake[index]
       objects.push({ x: segment.x, y: segment.y, type: segType(index, this.snake.length), seg: index, segLen: this.snake.length })
-    })
+    }
 
     if (this.isTwoSnakeMode()) {
-      this.snake2.forEach((segment, index) => {
+      for (let index = 0; index < this.snake2.length; index++) {
+        const segment = this.snake2[index]
         const t = segType(index, this.snake2.length)
         objects.push({ x: segment.x, y: segment.y, type: t === 'head' ? 'head2' : t === 'tail' ? 'tail2' : 'body2' })
-      })
+      }
     }
 
     objects.push({ x: this.food.x, y: this.food.y, type: 'food' })
@@ -898,8 +915,7 @@ class SnakeGame {
     })
     document.getElementById('play-again')!.addEventListener('click', () => this.startNewGame())
     document.getElementById('back-to-menu')!.addEventListener('click', () => {
-      if (this.gameLoop) clearInterval(this.gameLoop)
-      this.gameLoop = null
+      this.stopLoop()
       this.cancelLevelMorph()
       this.stopAutoRotate()
       this.botEnabled = false
@@ -1029,8 +1045,7 @@ class SnakeGame {
 
     if (e.key === 'Escape') {
       if (!document.getElementById('menu')!.classList.contains('hidden')) return
-      if (this.gameLoop) clearInterval(this.gameLoop)
-      this.gameLoop = null
+      this.stopLoop()
       this.cancelLevelMorph()
       this.stopAutoRotate()
       this.botEnabled = false
@@ -1174,7 +1189,7 @@ class SnakeGame {
           if (!this.gameStarted) {
             this.gameStarted = true
             this.gameStartTime = performance.now()
-            this.gameLoop = window.setInterval(() => this.update(), this.gameSpeed)
+            this.startLoopIfNeeded()
           }
         }
       }
@@ -1260,11 +1275,50 @@ class SnakeGame {
 
   // === Game loop ===
 
+  private stopLoop() {
+    if (this.gameLoop !== null) {
+      cancelAnimationFrame(this.gameLoop)
+      this.gameLoop = null
+    }
+    this.lastFrameTime = null
+    this.logicAccumulator = 0
+  }
+
   private startLoopIfNeeded() {
     if (this.gameLoop !== null) return
     this.gameStarted = true
     if (this.gameStartTime === 0) this.gameStartTime = performance.now()
-    this.gameLoop = window.setInterval(() => this.update(), this.gameSpeed)
+    this.lastFrameTime = null
+    this.logicAccumulator = 0
+    this.gameLoop = window.requestAnimationFrame(ts => this.frameStep(ts))
+  }
+
+  private frameStep(timestamp: number) {
+    if (this.gameLoop === null) return
+
+    if (this.lastFrameTime === null) {
+      this.lastFrameTime = timestamp
+    }
+
+    const elapsed = timestamp - this.lastFrameTime
+    this.lastFrameTime = timestamp
+    this.logicAccumulator += elapsed
+
+    let steps = 0
+    const maxSteps = 5
+    while (this.logicAccumulator >= this.gameSpeed && steps < maxSteps && this.gameLoop !== null && !this.isPaused && !this.isGameOver && !this.isTransitioning) {
+      this.update()
+      this.logicAccumulator -= this.gameSpeed
+      steps++
+    }
+
+    if (this.logicAccumulator >= this.gameSpeed) {
+      this.logicAccumulator = 0
+    }
+
+    if (this.gameLoop !== null) {
+      this.gameLoop = window.requestAnimationFrame(ts => this.frameStep(ts))
+    }
   }
 
   startNewGame(mode?: GameMode) {
@@ -1360,8 +1414,7 @@ class SnakeGame {
     if (this.rainbowSnake) this.showRainbowBanner()
     else this.hideRainbowBanner()
 
-    if (this.gameLoop) clearInterval(this.gameLoop)
-    this.gameLoop = null
+    this.stopLoop()
 
     this.updateModeUI()
     this.updateBotUI()
@@ -1908,8 +1961,8 @@ class SnakeGame {
     this.gameSpeed = this.gameSpeed / 2
     this.updateCanvasSize()
 
-    if (this.gameLoop) clearInterval(this.gameLoop)
-    this.gameLoop = window.setInterval(() => this.update(), this.gameSpeed)
+    this.stopLoop()
+    this.startLoopIfNeeded()
 
     this.spawnFood()
   }
@@ -1991,8 +2044,7 @@ class SnakeGame {
 
     // Animate the board reshaping from the old mask into the new one. Logic ticks
     // are paused for the morph; finishLevelMorph restarts the loop.
-    if (this.gameLoop) clearInterval(this.gameLoop)
-    this.gameLoop = null
+    this.stopLoop()
     this.startLevelMorph(prevMask, prevGridSize, moveMs)
   }
 
@@ -2182,8 +2234,8 @@ class SnakeGame {
 
     this.draw()
 
-    if (this.gameLoop) clearInterval(this.gameLoop)
-    this.gameLoop = window.setInterval(() => this.update(), this.gameSpeed)
+    this.stopLoop()
+    this.startLoopIfNeeded()
   }
 
   // Abandon an in-flight morph without restoring the old board (used when the game
@@ -2373,10 +2425,7 @@ class SnakeGame {
     // Leave auto-rotate running (it spins the frozen board into a death cam in
     // bot/bvb modes); the camera keys stay live too — see handleKeyPress. The
     // deferred endGame/endGameTwoPlayer stops auto-rotate when the freeze ends.
-    if (this.gameLoop) {
-      clearInterval(this.gameLoop)
-      this.gameLoop = null
-    }
+    this.stopLoop()
     // Hide the starvation alert so it doesn't overlap the death banner.
     document.getElementById('starvation-warning')!.classList.add('hidden')
     this.draw()
@@ -2386,10 +2435,7 @@ class SnakeGame {
   private endGame() {
     this.isGameOver = true
     this.stopAutoRotate()
-    if (this.gameLoop) {
-      clearInterval(this.gameLoop)
-      this.gameLoop = null
-    }
+    this.stopLoop()
 
     const highScore = this.getHighScore()
     if (this.score > highScore) {
@@ -2430,10 +2476,7 @@ class SnakeGame {
   private endGameTwoPlayer(p1Dead: boolean, p2Dead: boolean) {
     this.isGameOver = true
     this.stopAutoRotate()
-    if (this.gameLoop) {
-      clearInterval(this.gameLoop)
-      this.gameLoop = null
-    }
+    this.stopLoop()
 
     let winnerText: string
     let p1Result: GameResult
